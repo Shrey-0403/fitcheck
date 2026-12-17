@@ -12,6 +12,10 @@ It counts how many **new outfits** the item unlocks with your clothes, checks wh
 
 Built at a hackathon by [@Humbalumba](https://github.com/Humbalumba) and [@Shrey-0403](https://github.com/Shrey-0403).
 
+## Try it
+
+There is no public live demo: the backend runs several PyTorch models (about 1.8 GB of weights), so it needs a machine of its own rather than a free hosting tier. To try FitCheck, run it locally with Docker (see [Run it](#run-it)). To skip photographing your own clothes, load a 40-item demo closet with `scripts/seed_demo_closet.py` (see the [backend README](backend/README.md#seed-the-demo-closet)). It also works without a Gemini key, using an offline fallback.
+
 ## How it works
 
 ```
@@ -83,5 +87,9 @@ npm run dev                                   # http://localhost:3000
 ```
 
 Tests: `cd backend && python -m pytest tests -q`
+
+## License
+
+The code is released under the [MIT License](LICENSE). The models and datasets it uses keep their own licenses, listed in [CREDITS.md](CREDITS.md); notably, the SegFormer clothes model is for research and non-commercial use only.
 
 More detail: [backend README](backend/README.md) · [frontend README](frontend/README.md) · [API reference](API.md) · [credits and licenses](CREDITS.md)

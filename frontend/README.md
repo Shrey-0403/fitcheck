@@ -63,4 +63,4 @@ Fixture closet of 15 items (SVG garments), fake detection (2–4 items per photo
 - `src/app/{closet,add,buy,settings}/page.tsx` — screens
 
 ## Screenshots
-Generated with Playwright (390×844) into `/workspace/fitcheck/screenshots/`.
+See the [top-level README](../README.md) for screenshots of the app.
