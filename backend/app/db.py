@@ -391,7 +391,9 @@ def put_compat_scores(entries: list[tuple[list[str], float]], model: str) -> Non
 def save_evaluation(candidate_id: str, price, verdict: str, results: dict, outfits: list[dict]) -> str:
     uid = current_user_id()
     eid = new_id("ev_")
-    ts = now_iso()
+    # microseconds: latest_evaluation_for_item() orders by created_at, and ids are random, so two checks of the same
+    # item within one second must still sort in order. (Second-precision rows from older versions sort first.)
+    ts = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     with tx() as c:
         c.execute(m.evaluations.insert().values(id=eid, user_id=uid, candidate_item_id=candidate_id, price=price,
                                                 verdict=verdict, results=json.dumps(results), created_at=ts))

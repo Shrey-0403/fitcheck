@@ -1,7 +1,16 @@
-"""fashion-clip embeddings + FAISS closet index (cosine via inner product on L2-normalized vectors)."""
+"""fashion-clip embeddings + closet index (cosine via inner product on L2-normalized vectors).
+
+The index is an exact inner-product search (FAISS IndexFlatIP). VECTOR_BACKEND picks the engine:
+  faiss  (default on Linux / Docker)
+  numpy  (default on macOS): the same exact search in NumPy. torch and faiss-cpu each bundle their own OpenMP
+         runtime on macOS, and the second one to start aborts the process ("OMP: Error #15"), so FAISS can't run
+         next to the models there. Closets are at most a few hundred items, so NumPy is just as fast.
+Both engines return identical results (tests/test_vectors.py)."""
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 
 import numpy as np
@@ -13,6 +22,7 @@ from .models_runtime import get_fashion_clip
 log = logging.getLogger("fitcheck.vectors")
 FCLIP_KIND = "fclip"
 FCLIP_DIM = 512
+VECTOR_BACKEND = os.environ.get("VECTOR_BACKEND", "numpy" if sys.platform == "darwin" else "faiss").strip().lower()
 
 
 def _norm(x: np.ndarray) -> np.ndarray:
@@ -54,6 +64,46 @@ def ensure_fclip(item: dict) -> np.ndarray:
     return v
 
 
+class NumpyFlatIP:
+    """Exact inner-product index with ids: the subset of faiss.IndexIDMap(IndexFlatIP) that ClosetIndex uses."""
+
+    def __init__(self, dim: int):
+        self.dim = dim
+        self.vecs = np.zeros((0, dim), np.float32)
+        self.ids = np.zeros(0, np.int64)
+
+    @property
+    def ntotal(self) -> int:
+        return len(self.ids)
+
+    def add_with_ids(self, x: np.ndarray, ids: np.ndarray) -> None:
+        x = np.asarray(x, np.float32).reshape(-1, self.dim)
+        self.vecs = np.concatenate([self.vecs, x])
+        self.ids = np.concatenate([self.ids, np.asarray(ids, np.int64)])
+
+    def remove_ids(self, ids: np.ndarray) -> int:
+        keep = ~np.isin(self.ids, np.asarray(ids, np.int64))
+        n = int((~keep).sum())
+        self.vecs, self.ids = self.vecs[keep], self.ids[keep]
+        return n
+
+    def search(self, q: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+        q = np.asarray(q, np.float32).reshape(-1, self.dim)
+        scores = q @ self.vecs.T
+        k = min(k, self.ntotal)
+        order = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+        return np.take_along_axis(scores, order, axis=1), self.ids[order]
+
+
+def new_flat_ip_index(dim: int):
+    if VECTOR_BACKEND == "faiss":
+        import faiss
+        return faiss.IndexIDMap(faiss.IndexFlatIP(dim))
+    if VECTOR_BACKEND != "numpy":
+        raise ValueError(f"VECTOR_BACKEND must be 'faiss' or 'numpy', not {VECTOR_BACKEND!r}")
+    return NumpyFlatIP(dim)
+
+
 class ClosetIndex:
     """IndexIDMap(IndexFlatIP) over closet items; int64 ids map to item ids via a side table."""
 
@@ -63,8 +113,7 @@ class ClosetIndex:
         self.id_map: dict[int, str] = {}
 
     def _new(self):
-        import faiss
-        return faiss.IndexIDMap(faiss.IndexFlatIP(FCLIP_DIM))
+        return new_flat_ip_index(FCLIP_DIM)
 
     def load_or_rebuild(self):
         """Built in memory from the embeddings stored in the database (per user; nothing on disk)."""
@@ -83,7 +132,7 @@ class ClosetIndex:
             if vecs:
                 self.index.add_with_ids(np.stack(vecs).astype(np.float32), np.array(fids, dtype=np.int64))
             self.save()
-            log.info("Rebuilt FAISS index with %d closet items", len(vecs))
+            log.info("Rebuilt %s closet index with %d closet items", VECTOR_BACKEND, len(vecs))
 
     def save(self):
         """No-op: the index is rebuilt from item_embeddings rows when an instance first needs it."""
