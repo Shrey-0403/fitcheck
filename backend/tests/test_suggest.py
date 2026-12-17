@@ -154,7 +154,7 @@ def _evaluate(client, key, price, candidates):
 def test_skip_alternatives_offline(client, candidates, offline_suggest):
     ev = _evaluate(client, "near_dup_top", 28, candidates)
     assert ev["verdict"]["decision"] == "SKIP"
-    n0 = client.get("/api/health").json()["closet_size"]
+    n0 = len(client.get("/api/closet/items").json()["items"])
     r = client.post(f"/api/evaluations/{ev['evaluation_id']}/suggestions")
     assert r.status_code == 200, r.text
     d = r.json()
@@ -166,7 +166,8 @@ def test_skip_alternatives_offline(client, candidates, offline_suggest):
         assert (s["total_new_outfits"] > ev["total_new_outfits"]
                 or s["value"]["value_score"] > ev["value"]["value_score"])
         assert "outfit" in s["reason"] and "$" in s["reason"]
-        assert s["image_url"].startswith("/media/suggest/") and s["product_url"].startswith("https://")
+        assert s["image_url"].startswith("/media/") and "/suggest/" in s["image_url"]
+        assert s["product_url"].startswith("https://")
         assert s["outfits"] and all(any(i["id"] == s["id"] for i in o["items"]) for o in s["outfits"])
         sus = s["sustainability"]
         assert sus["supported"] and 0 <= sus["score"] <= 100 and sus["garment_type"] == "tshirt"
@@ -179,11 +180,11 @@ def test_skip_alternatives_offline(client, candidates, offline_suggest):
     assert keys == sorted(keys, reverse=True)
     assert all("per wear" in s["reason"] for s in d["suggestions"])
     # suggestions never enter the closet / FAISS
-    assert client.get("/api/health").json()["closet_size"] == n0
+    assert len(client.get("/api/closet/items").json()["items"]) == n0
     ids = {i["id"] for i in client.get("/api/closet/items").json()["items"]}
     assert not ids & {s["id"] for s in d["suggestions"]}
     from app.vectors import closet_index
-    assert not set(closet_index.id_map.values()) & {s["id"] for s in d["suggestions"]}
+    assert not set(closet_index._get().id_map.values()) & {s["id"] for s in d["suggestions"]}
 
 
 def test_buy_pairings_offline_and_cache(client, candidates, offline_suggest, monkeypatch):

@@ -19,14 +19,21 @@ stub scorer is used instead (`/api/health` → `"scorer": "stub"`).
 
 ## Seed the demo closet
 ```bash
-python scripts/seed_demo_closet.py --reset   # ~40 closet items + 8 held-out candidates (~1 min)
-python scripts/seed_demo_closet.py           # idempotent top-up
-python scripts/demo_report.py                # evaluate every seeded candidate + closet score stats
-python scripts/calibrate_redundancy.py       # similarity stats used to pick redundancy thresholds
-python scripts/contact_sheet.py /tmp/s.jpg   # visual check of closet + candidates
+python -m app.compat.prepare_weights                              # OutfitTransformer weights, once
+python scripts/seed_demo_closet.py --email you@example.com          # ~40 closet items + 7 held-out candidates
+python scripts/seed_demo_closet.py --email you@example.com --reset  # wipe that account's closet first
+python scripts/seed_demo_closet.py --email demo@example.com --create  # new account without a password
+python scripts/seed_demo_closet.py --for-tests                      # test closet in ../fitcheck-testdata
 ```
+Sign up in the app first (or pass `--create`), then seed your account. `--for-tests` seeds the pytest user into a
+separate SQLite folder next to the repo; the tests copy it on every run, so all of them run instead of skipping.
+Not yet updated for accounts (they still assume one user): `demo_report.py`, `calibrate_redundancy.py`,
+`contact_sheet.py`, `remove_accessories.py`, `render_closet.py`.
+
+**macOS:** the closet index uses NumPy there instead of FAISS (`VECTOR_BACKEND`, see `app/vectors.py`): torch and
+faiss-cpu each ship their own OpenMP runtime on macOS and crash when loaded together. Results are identical.
 Source: **Polyvore** product cut-outs on white (HF `owj0421/polyvore` images + `owj0421/polyvore-outfits`
-test-split outfits; ~2 GB HF cache, already present on this box). We take 8 real women's top+bottom(+outerwear)(+shoes)
+test-split outfits; ~2.4 GB download on first run). We take 8 real women's top+bottom(+outerwear)(+shoes)
 outfits, 4 real dress outfits and 2 real men's outfits, so the closet contains sets that genuinely go together:
 11 tops, 10 bottoms, 7 outerwear, 4 dresses, 8 shoes (32 womens / 8 mens items). Attributes come from the Polyvore category +
 product-name keywords with fashion-clip zero-shot filling gaps (no Gemini needed). The earlier

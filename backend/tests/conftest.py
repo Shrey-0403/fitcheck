@@ -7,12 +7,14 @@ Users: every function in app/db.py works on the current user's rows only (NoUser
 fixture runs each test as TEST_USER_ID, and the `client` fixture sends a real signed JWT for that user, so requests go
 through the same auth as production (app/auth.py::require_user).
 
-Demo closet: the test user's closet starts empty. Tests that need the seeded Polyvore closet (`candidates`,
-`closet_item`) skip until it's seeded for that user.
+Demo closet: seed it once with `python scripts/seed_demo_closet.py --for-tests` (writes ../fitcheck-testdata next to
+the repo, or $FITCHECK_TEST_DATA_DIR). Each run starts from a copy of that dir, so tests can't change it. Without it,
+the test user's closet starts empty and tests that need it (`demo_closet`, `candidates`, `closet_item`) skip.
 
 Gemini is switched off (FITCHECK_GEMINI_OFF=1) so tests never spend quota; FITCHECK_TEST_GEMINI=1 re-enables it."""
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -23,6 +25,14 @@ import pytest
 BACKEND = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 _tmp = Path(tempfile.mkdtemp(prefix="fitcheck_test_"))
+TEST_DATA = Path(os.environ.get("FITCHECK_TEST_DATA_DIR") or BACKEND.parent.parent / "fitcheck-testdata")
+if (TEST_DATA / "fitcheck-test.db").exists():  # seeded demo closet: start from a copy
+    src, dst = sqlite3.connect(TEST_DATA / "fitcheck-test.db"), sqlite3.connect(_tmp / "fitcheck-test.db")
+    src.backup(dst)  # consistent snapshot, including WAL contents
+    dst.close()
+    src.close()
+    if (TEST_DATA / "media").exists():
+        shutil.copytree(TEST_DATA / "media", _tmp / "media")
 
 # ---- isolation: set before any app module is imported (app/config.py and app/db.py read these at import / first use)
 os.environ["FITCHECK_DATA_DIR"] = str(_tmp)
@@ -43,7 +53,7 @@ if (Path(os.environ["HF_HOME"]) / "hub").exists():
 if os.environ.get("FITCHECK_TEST_GEMINI") != "1":
     os.environ["FITCHECK_GEMINI_OFF"] = "1"
 
-TEST_USER_ID = "u_test"
+TEST_USER_ID = "u_test"  # also in scripts/seed_demo_closet.py
 TEST_USER_EMAIL = "test@fitcheck.test"
 
 
@@ -94,14 +104,16 @@ def client(test_user):
         yield c
 
 
-@pytest.fixture
-def candidates():
-    """Held-out demo candidates by test_key (seeded Polyvore closet)."""
+@pytest.fixture(scope="session")
+def candidates(test_user):
+    """Held-out demo candidates by test_key (seeded Polyvore closet). Looked up once per run, like the seeded ids:
+    a test may later move one into the closet (test_candidate_add_to_closet)."""
     from app import db
-    found = {c["attributes"]["test_key"]: c["id"] for c in db.list_items(status="candidate")
-             if c["attributes"].get("test_key")}
+    with db.as_user(test_user):
+        found = {c["attributes"]["test_key"]: c["id"] for c in db.list_items(status="candidate")
+                 if c["attributes"].get("test_key")}
     if not found:
-        pytest.skip("demo closet not seeded for the test user")
+        pytest.skip("demo closet not seeded: run scripts/seed_demo_closet.py --for-tests")
     return found
 
 
@@ -110,7 +122,7 @@ def demo_closet():
     """Skip unless the test user's closet has the seeded demo items."""
     from app import db
     if not db.list_items(status="closet"):
-        pytest.skip("demo closet not seeded for the test user")
+        pytest.skip("demo closet not seeded: run scripts/seed_demo_closet.py --for-tests")
 
 
 @pytest.fixture
@@ -129,6 +141,6 @@ def closet_item():
     def pick(category: str = "top") -> dict:
         it = next((x for x in db.list_items(status="closet") if x["category"] == category), None)
         if it is None:
-            pytest.skip(f"demo closet not seeded for the test user (no '{category}' item)")
+            pytest.skip(f"no '{category}' in the test closet: run scripts/seed_demo_closet.py --for-tests")
         return it
     return pick

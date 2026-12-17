@@ -6,10 +6,20 @@ people wearing clothes saturate its scores near 1.0. We take whole *real* Polyvo
 owj0421/polyvore-outfits, images from owj0421/polyvore) so the closet contains sets that genuinely go
 together, plus 2 men's outfits (menswear is rare in Polyvore).
 
-  python scripts/seed_demo_closet.py            # add anything missing (idempotent, ids 'seed_pv<id>')
-  python scripts/seed_demo_closet.py --reset    # wipe DB, FAISS and media, then reseed
-Also seeds held-out *candidate* items (status 'candidate', ids 'seedcand_pv<id>', attributes.test_key)
-and writes their images to data/test_images/product_<key>.jpg.
+Multi-user: the closet is seeded into ONE account, picked by email. The database is whatever the backend uses
+(DATABASE_URL, else SQLite in FITCHECK_DATA_DIR); images go to that user's media folder.
+
+  python scripts/seed_demo_closet.py --email you@example.com            # add anything missing (idempotent)
+  python scripts/seed_demo_closet.py --email you@example.com --reset    # wipe that user's closet, then reseed
+  python scripts/seed_demo_closet.py --email demo@example.com --create  # make a sign-in-less account first
+  python scripts/seed_demo_closet.py --for-tests                        # closet for the pytest user (see below)
+
+--for-tests seeds the pytest user (tests/conftest.py) into a separate SQLite data dir, ../fitcheck-testdata next to
+the repo by default (or --for-tests DIR / $FITCHECK_TEST_DATA_DIR). Your dev database and S3 bucket are never used.
+Every test run copies that dir, so the demo-closet tests stop skipping.
+
+Item ids are per user ('seed_<user>_pv<id>'). Also seeds held-out *candidate* items (status 'candidate',
+attributes.test_key) and writes their images to backend/data/test_images/product_<key>.jpg.
 Attributes come from Polyvore category + product-name keywords, with fashion-clip zero-shot filling gaps
 (no Gemini needed). Picks are pinned in data/seed_manifest.json.
 """
@@ -21,18 +31,51 @@ import glob
 import io
 import json
 import logging
+import os
 import random
 import re
 import shutil
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+BACKEND = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND))
+REPO_DATA = BACKEND / "data"  # committed: seed_manifest.json (pinned picks) and test_images/
+# the pytest user (must match tests/conftest.py)
+TEST_USER_ID, TEST_USER_EMAIL = "u_test", "test@fitcheck.test"
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    who = ap.add_mutually_exclusive_group(required=True)
+    who.add_argument("--email", help="seed this account's closet")
+    who.add_argument("--for-tests", nargs="?", const="", metavar="DIR",
+                     help="seed the pytest user into DIR (default $FITCHECK_TEST_DATA_DIR or ../fitcheck-testdata)")
+    ap.add_argument("--create", action="store_true", help="create the --email account if it doesn't exist "
+                                                          "(no password: set one with 'forgot password')")
+    ap.add_argument("--reset", action="store_true", help="wipe this user's closet data and media first")
+    ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--reselect", action="store_true", help="ignore data/seed_manifest.json and pick again")
+    args = ap.parse_args(argv)
+    if args.for_tests is not None:  # must run before app.config / app.db are imported
+        d = Path(args.for_tests or os.environ.get("FITCHECK_TEST_DATA_DIR") or BACKEND.parent.parent / "fitcheck-testdata")
+        d = d.expanduser().resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        os.environ["FITCHECK_DATA_DIR"] = str(d)
+        os.environ["DATABASE_URL"] = f"sqlite:///{d / 'fitcheck-test.db'}"
+        os.environ.pop("POSTGRES_URL", None)
+        os.environ["MEDIA_STORE"] = "local"
+        args.test_data_dir = d
+    return args
+
+
+ARGS = parse_args() if __name__ == "__main__" else None
 
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
 from app import config, db  # noqa: E402
+from app import models as m  # noqa: E402
 
 log = logging.getLogger("seed")
 # clothes and shoes only (no accessories anywhere in FitCheck): Polyvore bags/jewellery/hats are never seeded
@@ -270,7 +313,7 @@ def make_assets(img: Image.Image, stem: str) -> dict:
     from app.segment import white_bg_cutout
     img = img.convert("RGB")
     rgba, white = white_bg_cutout(img)
-    d = config.MEDIA_DIR / "seed"
+    d = config.user_media_dir("seed")
     paths = {"crop_path": d / "crops" / f"{stem}.jpg", "cutout_path": d / "cutouts" / f"{stem}.png",
              "white_path": d / "white" / f"{stem}.jpg"}
     for p in paths.values():
@@ -282,27 +325,47 @@ def make_assets(img: Image.Image, stem: str) -> dict:
 
 
 # ------------------------------------------------------------------ main
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--reset", action="store_true", help="wipe DB, FAISS index and media first")
-    ap.add_argument("--seed", type=int, default=11)
-    ap.add_argument("--reselect", action="store_true", help="ignore data/seed_manifest.json and pick again")
-    args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+def resolve_user(args) -> str:
+    """The account to seed: the pytest user (--for-tests) or --email (created with --create)."""
+    from sqlalchemy import func, select
+    if args.for_tests is not None:
+        uid, email, create = TEST_USER_ID, TEST_USER_EMAIL, True
+    else:
+        uid, email, create = None, args.email.strip().lower(), args.create
+    with db.tx() as c:
+        row = c.execute(select(m.users.c.id).where(func.lower(m.users.c.email) == email)).first()
+        if row:
+            return row.id
+        if not create:
+            raise SystemExit(f"no account with email {email}: sign up in the app first, or pass --create")
+        uid = uid or db.new_id("u_")
+        c.execute(m.users.insert().values(id=uid, email=email, first_name=email.split("@")[0][:100]))
+    log.info("created account %s (%s)", email, uid)
+    return uid
 
-    if args.reset:
-        log.info("Resetting DB, FAISS and media")
-        db.reset_all()
-        for p in (config.FAISS_PATH, config.FAISS_PATH.with_suffix(".ids.npy")):
-            p.unlink(missing_ok=True)
-        for sub in ("seed", "originals", "crops", "cutouts", "white", "context"):
-            shutil.rmtree(config.MEDIA_DIR / sub, ignore_errors=True)
-            (config.MEDIA_DIR / sub).mkdir(parents=True, exist_ok=True)
+
+def main(args=None):
+    args = args or ARGS or parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     db.init_db()
+    uid = resolve_user(args)
+    log.info("Seeding the closet of user %s into %s", uid, db.database_url().split("@")[-1])
+    with db.as_user(uid):
+        seed(args, uid)
+    if getattr(args, "test_data_dir", None):
+        log.info("Test closet ready in %s; pytest picks it up automatically", args.test_data_dir)
+
+
+def seed(args, uid: str):
+    prefix = f"seed_{uid.removeprefix('u_')[:12]}_"  # item ids are global primary keys: keep them per user
+    if args.reset:
+        log.info("Resetting this user's closet data and media")
+        db.reset_all()
+        shutil.rmtree(config.user_media_dir("seed"), ignore_errors=True)
 
     meta = load_meta()
     sets = load_sets()
-    manifest_path = config.DATA_DIR / "seed_manifest.json"
+    manifest_path = REPO_DATA / "seed_manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
     if manifest.get("source") != "polyvore" or args.reselect:
         manifest = {"source": "polyvore", **choose(meta, sets, args.seed)}
@@ -341,18 +404,19 @@ def main():
         manifest["candidates"]["near_dup_top"] = list(cands["near_dup_top"])
     manifest_path.write_text(json.dumps(manifest, indent=1))
 
-    for old in config.TEST_IMAGES_DIR.glob("product_*.jpg"):
+    test_images = REPO_DATA / "test_images"
+    for old in test_images.glob("product_*.jpg"):
         old.unlink()
     created = 0
     plan = [(iid, g, "closet", None) for iid, g in closet] + [(v[0], v[1], "candidate", k) for k, v in cands.items()]
     for iid, gender, status, key in plan:
-        item_id = ("seed_pv" if status == "closet" else "seedcand_pv") + iid
+        item_id = prefix + ("pv" if status == "closet" else "cand_pv") + iid
         if iid not in imgs:
             log.warning("no image for %s", iid)
             continue
         img = Image.open(io.BytesIO(imgs[iid])).convert("RGB")
         if key:
-            img.save(config.TEST_IMAGES_DIR / f"product_{key}.jpg", quality=92)
+            img.save(test_images / f"product_{key}.jpg", quality=92)
         if db.get_item(item_id):
             continue
         assets = make_assets(img, item_id)

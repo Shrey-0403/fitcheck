@@ -4,6 +4,12 @@
 
 It counts how many **new outfits** the item unlocks with your clothes, checks whether it's **redundant** with something you already have, estimates **cost per wear** and **sustainability impact**, and gives one 0–100 score: **BUY / CONSIDER / SKIP**.
 
+<p>
+  <img src="screenshots/readme-closet.jpg" width="32%" alt="My Closet: 40 items on racks" />
+  <img src="screenshots/readme-detect.jpg" width="32%" alt="Photo of an item, detected and cut out" />
+  <img src="screenshots/readme-verdict.jpg" width="32%" alt="Verdict: BUY 98/100, 41 new outfits" />
+</p>
+
 Built at a hackathon by [@Humbalumba](https://github.com/Humbalumba) and [@Shrey-0403](https://github.com/Shrey-0403).
 
 ## How it works
