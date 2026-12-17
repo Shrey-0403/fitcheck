@@ -312,7 +312,8 @@ def test_detect_url_endpoint(monkeypatch):
     _stub_pipeline(monkeypatch, n_items=1)
     real = product_link.scrape
     monkeypatch.setattr(product_link, "scrape", lambda url, client=None: real(url, client=globals()["client"](SHOP_ROUTES)))
-    tc = TestClient(main.app)  # no `with`: skip the startup warmup (model loading)
+    from conftest import auth_header
+    tc = TestClient(main.app, headers=auth_header())  # no `with`: skip the startup warmup (model loading)
     r = tc.post("/api/detect-url", json={"url": "store.test/products/organic-linen-camp-shirt"})
     assert r.status_code == 200, r.text
     d = r.json()

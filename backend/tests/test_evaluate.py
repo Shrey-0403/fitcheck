@@ -48,7 +48,7 @@ def test_health(client):
     assert h["ok"] is True and h["scorer"] in ("outfit_transformer", "stub") and isinstance(h["gemini"], bool)
 
 
-def test_closet_listing(client):
+def test_closet_listing(client, demo_closet):
     items = client.get("/api/closet/items").json()["items"]
     assert len(items) >= 35
     cats = {i["category"] for i in items}
@@ -164,8 +164,10 @@ def test_no_shoes_layer_setting(client, candidates):
     check_shape(res)
 
 
-def test_calibration_math():
+def test_calibration_math(monkeypatch):
+    from app import scoring
     from app.scoring import calibrate, raw_cutoff
+    monkeypatch.setattr(scoring, "scorer_kind", lambda block=True: "outfit_transformer")  # real cutoffs, even if weights are missing
     for n, t in ((2, 0.15), (3, 0.35), (4, 0.6), (6, 0.6)):
         assert calibrate(t, n) == pytest.approx(0.5)
         assert raw_cutoff(0.5, n) == pytest.approx(t)
@@ -193,16 +195,20 @@ def test_settings_roundtrip(client):
 
 
 def test_old_saved_settings_are_ignored(client):
+    from sqlalchemy import select, update
     from app import db
-    with db.get_conn() as c:  # a settings row written by an older version
-        old = json.loads(c.execute("SELECT data FROM settings WHERE id=1").fetchone()[0])
-        c.execute("UPDATE settings SET data=? WHERE id=1",
-                  (json.dumps({**old, "monthly_budget": 200.0, "min_new_outfits": 3, "max_cost_per_outfit": 10.0}),))
+    from app import models as m
+    client.put("/api/settings", json={"style_goal": ""})  # make sure this user has a settings row
+    row = m.settings.c.user_id == db.current_user_id()
+    with db.tx() as c:  # a settings row written by an older version
+        old = json.loads(c.execute(select(m.settings.c.data).where(row)).scalar())
+        c.execute(update(m.settings).where(row).values(
+            data=json.dumps({**old, "monthly_budget": 200.0, "min_new_outfits": 3, "max_cost_per_outfit": 10.0})))
     got = client.get("/api/settings").json()
     assert not {"monthly_budget", "min_new_outfits", "max_cost_per_outfit"} & set(got)
     client.put("/api/settings", json={"style_goal": ""})
-    with db.get_conn() as c:
-        assert "budget" not in c.execute("SELECT data FROM settings WHERE id=1").fetchone()[0]
+    with db.tx() as c:
+        assert "budget" not in c.execute(select(m.settings.c.data).where(row)).scalar()
 
 
 def test_old_buy_skip_evaluation_recomputed_on_read(client, candidates):
@@ -210,13 +216,15 @@ def test_old_buy_skip_evaluation_recomputed_on_read(client, candidates):
     from app import db
     res = ev(client, candidates["dress_womens"], price=55)
     eid = res["evaluation_id"]
-    with db.get_conn() as c:
-        row = json.loads(c.execute("SELECT results FROM evaluations WHERE id=?", (eid,)).fetchone()[0])
+    from sqlalchemy import select, update
+    from app import models as m
+    with db.tx() as c:
+        row = json.loads(c.execute(select(m.evaluations.c.results).where(m.evaluations.c.id == eid)).scalar())
         row["value"] = {"price": 55.0, "cost_per_outfit": 9.17, "weighted_outfits": 5.1, "value_score": 47,
                         "redundancy_factor": 1.0, "budget_remaining": 200.0, "currency": "USD"}
         row["verdict"] = {"decision": "SKIP", "reasons": ["Only creates 2 new outfits — you want at least 3"]}
         row["settings"] = {**row["settings"], "monthly_budget": 200.0, "min_new_outfits": 3}
-        c.execute("UPDATE evaluations SET results=? WHERE id=?", (json.dumps(row), eid))
+        c.execute(update(m.evaluations).where(m.evaluations.c.id == eid).values(results=json.dumps(row)))
     got = client.get(f"/api/evaluations/{eid}")
     assert got.status_code == 200
     g = got.json()
@@ -243,7 +251,7 @@ def test_max_possible_outfits():
     assert max_possible_outfits(it(99, "top"), closet, {**S, "match_gender_presentation": False}) == 4 * 3
 
 
-def test_detect_add_evaluate_delete(client):
+def test_detect_add_evaluate_delete(client, demo_closet, fashion_clip):
     """Stage 1-2 via API (uses Gemini if GEMINI_API_KEY is set, else whole-image + zero-shot fallback)."""
     img = TEST_IMAGES / "product_top_womens.jpg"
     with open(img, "rb") as f:

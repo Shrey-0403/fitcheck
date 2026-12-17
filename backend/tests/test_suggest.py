@@ -5,7 +5,6 @@ REAL recorded store-search hits (<mode>.store_hits.json) and the photos of the p
 (<mode>.products.json + images/). No network, no Gemini calls.
 """
 import json
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -243,26 +242,36 @@ def test_grounding_tier_429_falls_back_without_marking_models_exhausted(monkeypa
     assert not gemini.grounding_available()
 
 
-# ------------------------------------------------------------------ DB migration
-def test_items_status_migration_preserves_rows(tmp_path):
-    from app import db
-    p = tmp_path / "old.db"
-    c = sqlite3.connect(p)
-    old_schema = db.SCHEMA.replace("'detected','suggestion'", "'detected'")
-    c.executescript(old_schema)
-    c.execute("INSERT INTO items(id,status,category,attributes,created_at) VALUES ('it_a','closet','top','{}','t')")
-    c.execute("INSERT INTO item_embeddings VALUES ('it_a','fclip','m',1,x'00000000','t')")
-    c.execute("INSERT INTO evaluations VALUES ('ev_a','it_a',1,'BUY','{}','t')")
-    c.commit()
-    db._migrate_items_status(c)
-    sql = c.execute("SELECT sql FROM sqlite_master WHERE name='items'").fetchone()[0]
-    assert "'suggestion'" in sql
-    assert c.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 1
-    assert c.execute("SELECT COUNT(*) FROM item_embeddings").fetchone()[0] == 1
-    assert c.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0] == 1
-    c.execute("INSERT INTO items(id,status,category,attributes,created_at) VALUES ('it_s','suggestion','top','{}','t')")
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("DELETE FROM items WHERE id='it_a'")  # FKs still cascade after the table swap
-    assert c.execute("SELECT COUNT(*) FROM item_embeddings").fetchone()[0] == 0
-    db._migrate_items_status(c)  # idempotent
-    c.close()
+# ------------------------------------------------------------------ DB migrations (Alembic)
+def _alembic(eng, *cmd):
+    from alembic import command
+    from alembic.config import Config
+    from app import config
+    cfg = Config(str(config.BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(config.BACKEND_DIR / "migrations"))
+    cfg.attributes["engine"] = eng
+    getattr(command, cmd[0])(cfg, *cmd[1:])
+
+
+def test_migrations_build_the_full_schema_and_cascade(tmp_path):
+    """A fresh database migrated to head has every table in app/models.py, stores 'suggestion' items, and deleting an
+    item still cascades to its embeddings; upgrading twice is a no-op and downgrading removes everything."""
+    from sqlalchemy import create_engine, event, func, inspect, select
+    from app import models as m
+    eng = create_engine(f"sqlite:///{tmp_path / 'mig.db'}")
+    event.listen(eng, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys = ON"))
+    _alembic(eng, "upgrade", "head")
+    _alembic(eng, "upgrade", "head")  # idempotent
+    assert set(m.metadata.tables) <= set(inspect(eng).get_table_names())
+    with eng.begin() as c:
+        c.execute(m.users.insert().values(id="u_a", email="a@example.test"))
+        for iid, status in (("it_a", "closet"), ("it_s", "suggestion")):
+            c.execute(m.items.insert().values(id=iid, user_id="u_a", status=status, category="top", attributes="{}",
+                                              source="test", created_at="t", updated_at="t"))
+        c.execute(m.item_embeddings.insert().values(item_id="it_a", kind="fclip", user_id="u_a", model="m", dim=1,
+                                                    vector=b"\x00" * 4, created_at="t"))
+        c.execute(m.items.delete().where(m.items.c.id == "it_a"))
+        assert c.execute(select(func.count()).select_from(m.item_embeddings)).scalar() == 0
+        assert c.execute(select(m.items.c.status)).scalars().all() == ["suggestion"]
+    _alembic(eng, "downgrade", "base")
+    assert not set(m.metadata.tables) & set(inspect(eng).get_table_names())

@@ -46,9 +46,10 @@ next to real multi-item photos (flat lays, clothes on a bed, mannequin) for Stag
 
 ## Test
 ```bash
-python -m pytest tests -q     # 81 tests on a snapshot copy of the DB, Gemini off (FITCHECK_GEMINI_OFF=1); ~25 s
-# test data: $FITCHECK_TEST_DATA_DIR, else ../../fitcheck-testdata if present, else data/. The live closet can be
-# small/empty, so seed a scratch dir once:  FITCHECK_DATA_DIR=../../fitcheck-testdata python scripts/seed_demo_closet.py --reset
+python -m pytest tests -q     # ~290 tests, ~35 s, Gemini off (FITCHECK_GEMINI_OFF=1)
+# Each run uses a throwaway SQLite DB + data dir and a signed-in test user (tests/conftest.py); your dev DB,
+# DATABASE_URL and S3 bucket are never touched. Tests that need the seeded demo closet or the fashion-clip weights
+# skip with a reason (run with -rs to see them).
 GEMINI_API_KEY=... python scripts/test_gemini.py   # Stage 1+2 on data/test_images (throwaway DB)
 # previews: /tmp/gemini_<model>_<photo>.jpg (boxes) and ..._cuts.jpg (cutouts + segmentation strategy)
 # compare a model: GEMINI_MODEL=gemini-3.7-flash GEMINI_FALLBACK_MODEL=gemini-3.7-flash GEMINI_CHAIN_MAX=1 python scripts/test_gemini.py

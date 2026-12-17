@@ -183,8 +183,10 @@ def test_closet_listing_has_no_accessories(client):
 
 # ------------------------------------------------------------------ Should I buy?
 def test_evaluate_accessory_is_friendly_and_not_saved(client, legacy_accessory):
-    with db.get_conn() as c:
-        n_ev = c.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0]
+    from sqlalchemy import func, select
+    from app import models as m
+    with db.tx() as c:
+        n_ev = c.execute(select(func.count()).select_from(m.evaluations)).scalar()
     r = client.post("/api/evaluate", json={"item_id": legacy_accessory, "price": 40})
     assert r.status_code == 200
     res = r.json()
@@ -192,8 +194,8 @@ def test_evaluate_accessory_is_friendly_and_not_saved(client, legacy_accessory):
     assert res["message"].startswith("FitCheck only checks clothes and shoes right now")
     assert res["verdict"]["reasons"] == [res["message"]] and res["evaluation_id"] is None
     assert res["outfits"] == [] and res["sustainability"] is None
-    with db.get_conn() as c:
-        assert c.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0] == n_ev
+    with db.tx() as c:
+        assert c.execute(select(func.count()).select_from(m.evaluations)).scalar() == n_ev
     assert db.get_item(legacy_accessory)["status"] == "detected"  # not turned into a saved candidate
     assert db.get_embedding(legacy_accessory, "fclip") is None
 

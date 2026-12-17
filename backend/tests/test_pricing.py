@@ -187,7 +187,7 @@ def test_api_estimate_then_user_override(client, candidates):
         db.update_item(iid, attributes=orig)
 
 
-def test_patch_price_marks_user(client):
+def test_patch_price_marks_user(client, demo_closet):
     from app import db
     it = next(i for i in db.list_items(status="closet") if not (i["attributes"] or {}).get("price"))
     orig = it["attributes"]
@@ -200,7 +200,7 @@ def test_patch_price_marks_user(client):
         db.update_item(it["id"], attributes=orig)
 
 
-def test_backfill_gemini_batch_and_quota_fallback(client, monkeypatch):
+def test_backfill_gemini_batch_and_quota_fallback(client, demo_closet, monkeypatch):
     from app import db
     need = [i for i in db.list_items(status="closet") if pricing.needs_estimate(i)]
     assert need  # the seeded test closet has no prices
@@ -226,7 +226,7 @@ def test_backfill_gemini_batch_and_quota_fallback(client, monkeypatch):
     assert s["table_estimates"] == len(need) and "429" in s["error"]
 
 
-def test_backfill_writes_table_estimates_and_is_idempotent(client):
+def test_backfill_writes_table_estimates_and_is_idempotent(client, demo_closet):
     from app import db
     s = pricing.backfill(statuses=("closet",), use_gemini=False)
     assert s["gemini_calls"] == 0 and s["table_estimates"] == s["items_needing_estimate"] > 0

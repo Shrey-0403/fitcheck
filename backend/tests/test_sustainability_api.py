@@ -53,10 +53,13 @@ def test_saved_evaluation_computed_on_read(client, candidates):
     from app import db
     res = _ev(client, candidates["bottom_womens"], 45)
     eid = res["evaluation_id"]
-    with db.get_conn() as c:  # simulate an evaluation saved before the score existed
-        row = json.loads(c.execute("SELECT results FROM evaluations WHERE id=?", (eid,)).fetchone()[0])
+    from sqlalchemy import select, update
+    from app import models as m
+    ev_row = m.evaluations.c.id == eid
+    with db.tx() as c:  # simulate an evaluation saved before the score existed
+        row = json.loads(c.execute(select(m.evaluations.c.results).where(ev_row)).scalar())
         row.pop("sustainability")
-        c.execute("UPDATE evaluations SET results=? WHERE id=?", (json.dumps(row), eid))
+        c.execute(update(m.evaluations).where(ev_row).values(results=json.dumps(row)))
     got = client.get(f"/api/evaluations/{eid}").json()
     assert got["evaluation_id"] == eid and "settings" not in got
     assert got["sustainability"]["score"] == res["sustainability"]["score"]

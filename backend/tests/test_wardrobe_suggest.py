@@ -10,12 +10,13 @@ FX = Path(__file__).resolve().parent / "fixtures" / "suggest"
 
 
 def _reset_cache():
+    from sqlalchemy import delete
     from app import db, wardrobe_suggest as ws
+    from app import models as m
     ws._mem.clear()
     ws._errors.clear()
-    with db.get_conn() as c:
-        c.execute(ws._DDL)
-        c.execute("DELETE FROM wardrobe_suggestions")
+    with db.tx() as c:
+        c.execute(delete(m.wardrobe_suggestions))
 
 
 def _offline_fetch(products, grounded):
@@ -55,7 +56,7 @@ def offline_wardrobe(monkeypatch, tmp_path):
     _reset_cache()
 
 
-def test_wardrobe_endpoint_offline_ranked_and_cached(client, offline_wardrobe):
+def test_wardrobe_endpoint_offline_ranked_and_cached(client, demo_closet, fashion_clip, offline_wardrobe):
     r = client.get("/api/suggestions/wardrobe?wait=120")
     assert r.status_code == 200, r.text
     d = r.json()
@@ -83,7 +84,7 @@ def test_wardrobe_endpoint_offline_ranked_and_cached(client, offline_wardrobe):
     d2 = client.get("/api/suggestions/wardrobe").json()
     assert d2["status"] == "ready" and d2["cached"] is True and time.time() - t0 < 1.0
     assert [s["id"] for s in d2["suggestions"]] == [s["id"] for s in sugs]
-    # survives a restart (SQLite), not just memory
+    # survives a restart (stored in the database), not just memory
     from app import wardrobe_suggest as ws
     ws._mem.clear()
     assert client.get("/api/suggestions/wardrobe").json()["cached"] is True
@@ -93,7 +94,7 @@ def test_wardrobe_endpoint_offline_ranked_and_cached(client, offline_wardrobe):
     assert ns == sorted(ns, reverse=True) or len(set(cats)) > 1
 
 
-def test_closet_change_invalidates_cache(client, offline_wardrobe):
+def test_closet_change_invalidates_cache(client, demo_closet, offline_wardrobe):
     from app import db, wardrobe_suggest as ws
     closet = db.list_items(status="closet")
     settings = db.get_settings()
@@ -109,7 +110,7 @@ def test_closet_change_invalidates_cache(client, offline_wardrobe):
     assert ws.load_cached(k1) is None  # only the current closet's picks are kept
 
 
-def test_gemini_unavailable_gives_empty_list_and_reason(client, monkeypatch):
+def test_gemini_unavailable_gives_empty_list_and_reason(client, demo_closet, monkeypatch):
     monkeypatch.delenv("FITCHECK_SUGGEST_FIXTURE_DIR", raising=False)
     _reset_cache()
     d = client.get("/api/suggestions/wardrobe?wait=30").json()

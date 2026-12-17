@@ -1,4 +1,5 @@
-"""Clean product images (app/render.py): option 2 cleanup, verification, quota fallback, API, add-item robustness.
+"""Clean product images (app/render.py): option 2 cleanup, one-call Gemini redraw, quota fallback, API, add-item
+robustness. Items are synthetic garments owned by the test user, so no seeded demo closet is needed.
 Gemini is mocked everywhere (conftest sets FITCHECK_GEMINI_OFF=1; we monkeypatch the two Gemini call sites)."""
 import time
 
@@ -6,7 +7,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import db, render
+from app import config, db, render
 
 
 # ------------------------------------------------------------------ helpers
@@ -45,20 +46,38 @@ def fresh_state(tmp_path, monkeypatch):
     yield tmp_path
 
 
-@pytest.fixture(autouse=True, scope="module")
-def _cleanup_clean_dir():
-    yield
-    d = render.clean_dir()
-    for p in d.glob("*"):
-        p.unlink(missing_ok=True)
-    try:
-        d.rmdir()
-    except OSError:
-        pass
+_ATTRS = {
+    "top": {"subcategory": "t-shirt", "primary_color": "navy", "pattern": "solid", "gender_presentation": "unisex"},
+    "bottom": {"subcategory": "jeans", "primary_color": "blue", "pattern": "solid", "gender_presentation": "unisex"},
+    "outerwear": {"subcategory": "jacket", "primary_color": "olive", "pattern": "solid",
+                  "gender_presentation": "unisex"},
+}
 
 
-def _a_closet_item(category="top"):
-    return next(it for it in db.list_items(status="closet") if it["category"] == category)
+@pytest.fixture
+def make_item():
+    """make_item(category) -> a closet item for the test user with a synthetic cutout/white/crop; deleted afterwards."""
+    made = []
+
+    def make(category: str = "top", status: str = "closet") -> dict:
+        d = config.user_media_dir("test_items")
+        stem = db.new_id("syn_")
+        g = _garment(0)
+        white = Image.new("RGB", g.size, (255, 255, 255))
+        white.paste(g, mask=g.split()[3])
+        paths = {"cutout_path": d / f"{stem}_cutout.png", "white_path": d / f"{stem}_white.jpg",
+                 "crop_path": d / f"{stem}_crop.jpg"}
+        g.save(paths["cutout_path"])
+        white.save(paths["white_path"])
+        Image.new("RGB", g.size, (120, 90, 60)).save(paths["crop_path"])
+        iid = db.insert_item(status=status, category=category, label=f"test {category}", source="seed",
+                             attributes={"category": category, **_ATTRS[category]}, **paths)
+        made.append(iid)
+        return db.get_item(iid)
+    yield make
+    for iid in made:
+        render.forget(iid)
+        db.delete_item(iid)
 
 
 # ------------------------------------------------------------------ option 2: deterministic cleanup
@@ -109,78 +128,12 @@ def test_cleanup_never_rotates_squarish_or_crumpled_shapes():
     assert abs(render.estimate_tilt(blob)) <= render.RENDER_MAX_TILT
 
 
-def test_cleanup_on_real_closet_cutout():
-    it = _a_closet_item("bottom")
+def test_cleanup_on_real_closet_cutout(closet_item):
+    it = closet_item("bottom")
     out, info = render.cleanup_render(Image.open(it["cutout_path"]), Image.open(it["crop_path"]), category="bottom")
     assert out.size == (1024, 1024)
     assert tuple(np.asarray(out)[0, 0]) == (255, 255, 255)
     assert render.garment_mask_on_white(out).mean() > 0.05
-
-
-# ------------------------------------------------------------------ verification (Gemini mocked)
-def _verify(monkeypatch, *, clip=0.9, llm=None, llm_error=None, text=False, render_img=None):
-    item = {"id": "x", "label": "navy tee", "attributes": {"brand": "Acme"} if text else {"pattern": "solid"}}
-    ref, _ = render.cleanup_render(_garment(0))
-    ref_px = np.asarray(_garment(0).convert("RGB"))[np.asarray(_garment(0))[..., 3] > 127]
-    monkeypatch.setattr(render, "clip_similarity", lambda a, b: clip)
-
-    def fake_llm(orig, ren, it):
-        if llm_error:
-            raise llm_error
-        return {"same_garment": True, "has_text_or_logo": text, "text_matches": True, "color_matches": True,
-                "added_elements": False, "issues": [], "model": "mock-lite", **(llm or {})}
-    monkeypatch.setattr(render, "_gemini_verify_call", fake_llm)
-    return render.verify_render(item, render_img or ref, ref, ref_px, None)
-
-
-def test_verify_passes_for_faithful_render(monkeypatch):
-    c = _verify(monkeypatch)
-    assert c["passed"] and c["clip"]["passed"] and c["color"]["passed"] and c["gemini"]["same_garment"]
-
-
-def test_verify_fails_on_text_mismatch_low_clip_or_colour(monkeypatch):
-    c = _verify(monkeypatch, text=True, llm={"text_matches": False, "issues": ["logo text reads 'ACNE' not 'ACME'"]})
-    assert not c["passed"] and "ACME" in " ".join(c["issues"])
-    assert not _verify(monkeypatch, clip=0.5)["passed"]
-    red, _ = render.cleanup_render(_garment(0, color=(200, 30, 30)))
-    c = _verify(monkeypatch, render_img=red)
-    assert not c["color"]["passed"] and not c["passed"]
-    assert not _verify(monkeypatch, llm={"added_elements": True, "issues": ["added a hanger"]})["passed"]
-
-
-def test_verify_without_vision_call(monkeypatch):
-    err = render.RenderUnavailable("no verification model available")
-    assert not _verify(monkeypatch, text=True, llm_error=err)["passed"]  # logo/text can't be verified -> reject
-    c = _verify(monkeypatch, text=False, llm_error=err)                   # plain item: local checks suffice
-    assert c["passed"] and c["gemini"]["skipped"]
-
-
-def test_verify_template_reference_rescues_canonical_relayout(monkeypatch):
-    """A catalog-pose re-layout scores low vs the crumpled cutout but high vs the template render; that passes only
-    when the vision QA actually ran and approved it."""
-    item = {"id": "x", "label": "navy tee", "attributes": {"pattern": "solid"}}
-    ref, _ = render.cleanup_render(_garment(0))
-    tmpl, _ = render.cleanup_render(_garment(1))
-    ref_px = np.asarray(_garment(0).convert("RGB"))[np.asarray(_garment(0))[..., 3] > 127]
-    monkeypatch.setattr(render, "clip_similarity", lambda a, b: 0.93 if b is tmpl else 0.60)
-    ok = {"same_garment": True, "has_text_or_logo": False, "text_matches": True, "color_matches": True,
-          "added_elements": False, "issues": [], "model": "mock"}
-    monkeypatch.setattr(render, "_gemini_verify_call", lambda o, r, i: dict(ok))
-    assert not render.verify_render(item, ref, ref, ref_px, None)["passed"]  # no template -> clip gate fails
-    c = render.verify_render(item, ref, ref, ref_px, None, alt_reference=tmpl)
-    assert c["passed"] and c["clip"]["via_template"] and c["clip"]["similarity_template"] == 0.93
-
-    def down(o, r, i):
-        raise render.RenderUnavailable("no verification model available")
-    monkeypatch.setattr(render, "_gemini_verify_call", down)
-    monkeypatch.setattr(render, "RENDER_VERIFY_GEMINI", "off")
-    c = render.verify_render(item, ref, ref, ref_px, None, alt_reference=tmpl)
-    assert not c["passed"]  # identity unverified -> don't trust a template-only CLIP pass
-    monkeypatch.setattr(render, "_gemini_verify_call", lambda o, r, i: dict(ok, same_garment=False, issues=["other"]))
-    assert not render.verify_render(item, ref, ref, ref_px, None, alt_reference=tmpl)["passed"]
-    monkeypatch.setattr(render, "_gemini_verify_call", lambda o, r, i: dict(ok))
-    monkeypatch.setattr(render, "clip_similarity", lambda a, b: 0.60)  # below both gates (cross-garment level)
-    assert not render.verify_render(item, ref, ref, ref_px, None, alt_reference=tmpl)["passed"]
 
 
 def test_classify_errors():
@@ -197,109 +150,90 @@ def test_classify_errors():
     assert render.classify_error(E("503 UNAVAILABLE overloaded")) == "transient"
 
 
-# ------------------------------------------------------------------ orchestration: quota fallback / success / retry
-def test_quota_error_falls_back_to_cleanup_and_auto_disables(fresh_state, monkeypatch):
+# ------------------------------------------------------------------ orchestration: one call, quota fallback
+def test_quota_error_falls_back_and_auto_disables_once_every_model_is_blocked(fresh_state, monkeypatch, make_item):
     calls = []
 
     def boom(model, prompt, garment, context, pose_ref=None):
         calls.append(model)
         raise FakeQuotaError(model)
     monkeypatch.setattr(render, "_gemini_image_call", boom)
-    it = _a_closet_item("top")
-    try:
+    it = make_item("top")
+    models = render._image_models()
+    for _ in models:  # each render makes ONE call, to the next model that isn't blocked yet
         rec = render.render_item(it["id"], "auto")
         assert rec["status"] == "done" and rec["method"] in ("template", "cleanup") and rec["embed_source"] == "cutout"
-        assert len(calls) == render.RENDER_MAX_MODELS == 2  # tried the primary + ONE other model, then stopped
+        assert rec["checks"]["fallback_reason"] == "image generation failed"
         att = rec["checks"]["gemini_render"]["attempts"]
-        assert [a["error_kind"] for a in att] == ["no_access", "no_access"]
-        st = render.gemini_status()
-        assert st["disabled"] and "limit: 0" in st["last_error"]
-        assert (fresh_state / "render_state.json").exists()  # persisted across restarts
-        rec2 = render.render_item(it["id"], "auto")  # no further image calls once disabled
-        assert len(calls) == 2 and rec2["method"] in ("template", "cleanup")
-        assert rec2["checks"]["gemini_render"]["skipped"]
-        render._state = None  # simulate a restart: persisted disable still honoured
-        assert not render.gemini_render_available()
-    finally:
-        render.forget(it["id"])
+        assert len(att) == 1 and att[0]["error_kind"] == "no_access"
+    assert calls == models
+    st = render.gemini_status()
+    assert st["disabled"] and "limit: 0" in st["last_error"]
+    assert (fresh_state / "render_state.json").exists()  # persisted across restarts
+    rec2 = render.render_item(it["id"], "auto")  # no further image calls once disabled
+    assert len(calls) == len(models) and rec2["method"] in ("template", "cleanup")
+    assert rec2["checks"]["gemini_render"]["skipped"]
+    render._state = None  # simulate a restart: persisted disable still honoured
+    assert not render.gemini_render_available()
 
 
-def test_gemini_render_verified_switches_embeddings_and_retry(fresh_state, monkeypatch):
-    from app.vectors import FCLIP_KIND
-    it = _a_closet_item("top")
-    before = db.get_embedding(it["id"], FCLIP_KIND)
-    calls, verdicts = [], [False, True]  # first render rejected by QA, retry accepted
+def test_gemini_render_is_one_call_and_keeps_cutout_embeddings(fresh_state, monkeypatch, make_item):
+    it = make_item("top")
+    calls = []
 
     def fake_image(model, prompt, garment, context, pose_ref=None):
-        calls.append(prompt)
+        calls.append(model)
         out, _ = render.cleanup_render(Image.open(it["cutout_path"]))  # a 'render' that matches the garment
         return out
     monkeypatch.setattr(render, "_gemini_image_call", fake_image)
-
-    def fake_verify(orig, ren, item):
-        ok = verdicts.pop(0)
-        return {"same_garment": ok, "has_text_or_logo": False, "text_matches": True, "color_matches": True,
-                "added_elements": False, "issues": [] if ok else ["sleeves too short"], "model": "mock-lite"}
-    monkeypatch.setattr(render, "_gemini_verify_call", fake_verify)
-    try:
-        rec = render.render_item(it["id"], "auto")
-        assert rec["method"] == "gemini" and rec["model"] == render.RENDER_MODEL
-        assert len(calls) == 2 and "sleeves too short" in calls[1]  # retry carried the QA issues
-        assert rec["checks"]["verification"]["passed"] and rec["embed_source"] == "clean"
-        after = db.get_embedding(it["id"], FCLIP_KIND)
-        assert after is not None and not np.allclose(after, before)
-        assert render.embedding_image_path(db.get_item(it["id"])) == rec["clean_path"]
-        # re-render deterministically -> embeddings go back to the cutout
-        rec2 = render.render_item(it["id"], "cleanup")
-        assert rec2["method"] == "cleanup" and rec2["embed_source"] == "cutout"
-        assert np.allclose(db.get_embedding(it["id"], FCLIP_KIND), before, atol=1e-5)
-    finally:
-        render.forget(it["id"])
+    rec = render.render_item(it["id"], "auto")
+    assert rec["method"] == "gemini" and rec["model"] == render.RENDER_MODEL and calls == [render.RENDER_MODEL]
+    assert rec["embed_source"] == "cutout"  # renders are unverified, so embeddings keep using the cutout
+    assert render.embedding_image_path(db.get_item(it["id"])) != rec["clean_path"]
+    rec2 = render.render_item(it["id"], "cleanup")
+    assert rec2["method"] == "cleanup" and "gemini_render" not in rec2["checks"]
 
 
-def test_failed_verification_twice_falls_back(fresh_state, monkeypatch):
-    it = _a_closet_item("bottom")
-    monkeypatch.setattr(render, "_gemini_image_call", lambda *a: Image.new("RGB", (512, 512), (250, 20, 20)))
-    monkeypatch.setattr(render, "_gemini_verify_call", lambda *a: {
-        "same_garment": False, "has_text_or_logo": False, "text_matches": True, "color_matches": False,
-        "added_elements": False, "issues": ["wrong garment"], "model": "mock"})
-    try:
-        rec = render.render_item(it["id"], "auto")
-        assert rec["method"] in ("template", "cleanup") and rec["checks"]["fallback_reason"] == "verification failed"
-        assert len(rec["checks"]["gemini_render"]["verifications"]) == 2
-    finally:
-        render.forget(it["id"])
+def test_no_image_falls_back_without_retry_or_blocking(fresh_state, monkeypatch, make_item):
+    calls = []
+
+    def no_image(*a, **k):
+        calls.append(1)
+        raise render.RenderUnavailable("no image in response (finish_reason=SAFETY)")
+    monkeypatch.setattr(render, "_gemini_image_call", no_image)
+    rec = render.render_item(make_item("bottom")["id"], "auto")
+    assert rec["method"] in ("template", "cleanup") and rec["checks"]["fallback_reason"] == "image generation failed"
+    assert len(calls) == 1 and rec["checks"]["gemini_render"]["attempts"][0]["error_kind"] == "no_image"
+    assert render.gemini_render_available()  # a missing image doesn't block the model or disable rendering
 
 
 # ------------------------------------------------------------------ API
-def test_render_endpoint_sync_and_background(client, monkeypatch):
+def test_render_endpoint_sync_and_background(client, monkeypatch, make_item):
     monkeypatch.setattr(render, "RENDER_GEMINI", "off")
     monkeypatch.setattr(render, "RENDER_ENABLED", True)
-    it = _a_closet_item("outerwear")
-    try:
-        r = client.post(f"/api/items/{it['id']}/render", json={"mode": "cleanup", "wait": True})
-        assert r.status_code == 200, r.text
-        j = r.json()
-        assert j["render_status"] == "done" and j["clean_method"] == "cleanup"
-        assert j["clean_image_url"].startswith("/media/clean/") and j["image_url"] == j["clean_image_url"]
-        assert j["original_image_url"] and j["original_image_url"] != j["clean_image_url"]
-        assert client.get(j["clean_image_url"]).status_code == 200
-        listed = {x["id"]: x for x in client.get("/api/closet/items").json()["items"]}
-        assert listed[it["id"]]["clean_image_url"] == j["clean_image_url"]
-        # background mode: pending first, then done with a new file
-        r = client.post(f"/api/items/{it['id']}/render")
-        assert r.status_code == 200 and r.json()["render_status"] in ("pending", "done")
-        for _ in range(120):
-            j2 = client.get(f"/api/items/{it['id']}").json()
-            if j2["render_status"] != "pending":
-                break
-            time.sleep(0.5)
-        assert j2["render_status"] == "done" and j2["clean_image_url"] != j["clean_image_url"]
-        assert client.post(f"/api/items/{it['id']}/render", json={"mode": "bogus"}).status_code == 422
-        assert client.post("/api/items/it_nope/render").status_code == 404
-        assert "render" in client.get("/api/health").json()
-    finally:
-        render.forget(it["id"])
+    it = make_item("outerwear")
+    r = client.post(f"/api/items/{it['id']}/render", json={"mode": "cleanup", "wait": True})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["render_status"] == "done" and j["clean_method"] == "cleanup"
+    assert j["clean_image_url"].startswith("/media/") and "/clean/" in j["clean_image_url"]
+    assert j["image_url"] == j["clean_image_url"]
+    assert j["original_image_url"] and j["original_image_url"] != j["clean_image_url"]
+    assert client.get(j["clean_image_url"]).status_code == 200
+    listed = {x["id"]: x for x in client.get("/api/closet/items").json()["items"]}
+    assert listed[it["id"]]["clean_image_url"] == j["clean_image_url"]
+    # background mode: pending first, then done with a new file
+    r = client.post(f"/api/items/{it['id']}/render")
+    assert r.status_code == 200 and r.json()["render_status"] in ("pending", "done")
+    for _ in range(120):
+        j2 = client.get(f"/api/items/{it['id']}").json()
+        if j2["render_status"] != "pending":
+            break
+        time.sleep(0.5)
+    assert j2["render_status"] == "done" and j2["clean_image_url"] != j["clean_image_url"]
+    assert client.post(f"/api/items/{it['id']}/render", json={"mode": "bogus"}).status_code == 422
+    assert client.post("/api/items/it_nope/render").status_code == 404
+    assert "render" in client.get("/api/health").json()
 
 
 def _detected_copy_of(it):
@@ -308,14 +242,14 @@ def _detected_copy_of(it):
                           white_path=it["white_path"], source="seed")  # 'seed' so delete keeps the shared files
 
 
-def test_add_item_works_when_rendering_fails(client, monkeypatch):
+def test_add_item_works_when_rendering_fails(client, monkeypatch, make_item, fashion_clip):
     monkeypatch.setattr(render, "SYNC", True)
     monkeypatch.setattr(render, "RENDER_ENABLED", True)
 
     def explode(*a, **k):
         raise RuntimeError("render exploded")
     monkeypatch.setattr(render, "render_item", explode)
-    iid = _detected_copy_of(_a_closet_item("top"))
+    iid = _detected_copy_of(make_item("top"))
     try:
         r = client.post("/api/closet/items", json={"item_ids": [iid]})
         assert r.status_code == 200, r.text
@@ -327,7 +261,7 @@ def test_add_item_works_when_rendering_fails(client, monkeypatch):
         client.delete(f"/api/closet/items/{iid}")
     # even if scheduling itself blows up, adding still succeeds
     monkeypatch.setattr(render, "_save", explode)
-    iid = _detected_copy_of(_a_closet_item("top"))
+    iid = _detected_copy_of(make_item("top"))
     try:
         assert client.post("/api/closet/items", json={"item_ids": [iid]}).status_code == 200
         assert db.get_item(iid)["status"] == "closet"
@@ -336,11 +270,11 @@ def test_add_item_works_when_rendering_fails(client, monkeypatch):
         client.delete(f"/api/closet/items/{iid}")
 
 
-def test_add_item_renders_in_background(client, monkeypatch):
+def test_add_item_renders_in_background(client, monkeypatch, make_item, fashion_clip):
     monkeypatch.setattr(render, "SYNC", True)
     monkeypatch.setattr(render, "RENDER_ENABLED", True)
     monkeypatch.setattr(render, "RENDER_GEMINI", "off")
-    iid = _detected_copy_of(_a_closet_item("bottom"))
+    iid = _detected_copy_of(make_item("bottom"))
     try:
         r = client.post("/api/closet/items", json={"item_ids": [iid]})
         assert r.status_code == 200
@@ -402,20 +336,17 @@ def test_image_api_key_prefers_separate_key(monkeypatch, tmp_path):
     assert gemini.image_api_key() == (None, "none")
 
 
-def test_gemini_gets_pose_reference_and_v2_prompt(fresh_state, monkeypatch):
-    it = _a_closet_item("top")
+def test_gemini_gets_pose_reference_and_v2_prompt(fresh_state, monkeypatch, make_item):
+    it = make_item("top")
     seen = {}
 
     def fake_image(model, prompt, garment, context, pose_ref=None):
         seen["prompt"], seen["pose_ref"] = prompt, pose_ref
         raise FakeQuotaError(model)
     monkeypatch.setattr(render, "_gemini_image_call", fake_image)
-    try:
-        rec = render.render_item(it["id"], "auto")
-        assert "WHAT WE KNOW ABOUT THIS GARMENT" in seen["prompt"] and "PURE WHITE" in seen["prompt"]
-        if rec["checks"].get("template", {}).get("template"):
-            assert seen["pose_ref"] is not None and "SCHEMATIC" in seen["prompt"]
-        else:
-            assert seen["pose_ref"] is None and "SCHEMATIC" not in seen["prompt"]
-    finally:
-        render.forget(it["id"])
+    rec = render.render_item(it["id"], "auto")
+    assert "WHAT WE KNOW ABOUT THIS GARMENT" in seen["prompt"] and "PURE WHITE" in seen["prompt"]
+    if rec["checks"].get("template", {}).get("template"):
+        assert seen["pose_ref"] is not None and "SCHEMATIC" in seen["prompt"]
+    else:
+        assert seen["pose_ref"] is None and "SCHEMATIC" not in seen["prompt"]

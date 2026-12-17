@@ -289,7 +289,7 @@ def test_prompt_follows_construction_details():
     assert "crew neckline" in p and "SCHEMATIC" in p and "Image 3" in p
 
 
-def test_render_closet_script_dry_run(capsys, monkeypatch):
+def test_render_closet_script_dry_run(capsys, monkeypatch, demo_closet):
     import sys
     from scripts import render_closet
     monkeypatch.setattr(sys, "argv", ["render_closet.py", "--dry-run", "--mode", "template"])
