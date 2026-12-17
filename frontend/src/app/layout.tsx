@@ -1,6 +1,10 @@
 import type { Metadata, Viewport } from "next";
+import { Fraunces, Geist } from "next/font/google";
 import "./globals.css";
 import { AppShell } from "@/components/AppShell";
+
+const fraunces = Fraunces({ subsets: ["latin"], variable: "--font-fraunces", axes: ["SOFT", "opsz"] });
+const geist = Geist({ subsets: ["latin"], variable: "--font-geist" });
 
 export const metadata: Metadata = {
   title: "FitCheck — should I buy it?",
@@ -12,12 +16,12 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
-  themeColor: "#f6f5f2",
+  themeColor: "#efede9",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
+    <html lang="en" className={`h-full antialiased ${fraunces.variable} ${geist.variable}`} suppressHydrationWarning>
       <body className="min-h-full" suppressHydrationWarning>
         <AppShell>{children}</AppShell>
       </body>

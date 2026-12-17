@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  Upload,
   Wand2,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -23,7 +25,7 @@ import { prepareImage } from "@/lib/image";
 import type { Attributes, DetectResponse, EvaluateResponse, Item } from "@/lib/types";
 import { categoryKey, categoryLabel, templateLabel } from "@/lib/constants";
 import { EST_PRICE_NOTE, cn, estMoney, money, pct, titleCase } from "@/lib/format";
-import { Button, Card, ErrorBanner, FormalityDots, ItemImage, PageTitle } from "@/components/ui";
+import { Button, Card, ErrorBanner, FormalityDots, ItemImage, Sheet } from "@/components/ui";
 import { FilePicker } from "@/components/FilePicker";
 import { PhotoWithBoxes, boxColor } from "@/components/PhotoWithBoxes";
 import { AttributeEditor, AttributeSummary, diffAttributes } from "@/components/AttributeEditor";
@@ -32,6 +34,22 @@ import { OutfitModal } from "@/components/OutfitModal";
 import { SuggestionsSection } from "@/components/Suggestions";
 import { SustainabilityCard } from "@/components/Sustainability";
 import { useToast } from "@/components/Toast";
+import { usePlusAction } from "@/components/PlusAction";
+import { SpinningGarment } from "@/components/SpinningGarment";
+
+/**
+ * Rotating product videos for the start screen. Drop the files in
+ * frontend/public/spin/ and set the paths here, e.g. "/spin/black-tee.mp4".
+ */
+const SPIN_VIDEOS: { tee: string | null; jeans: string | null } = { tee: null, jeans: null };
+
+/** Verdict colours, kept inside the closet's neutral palette. */
+const DECISION_TONE = {
+  BUY: "bg-gradient-to-br from-[#6d8062] to-[#46583f]",
+  CONSIDER: "bg-gradient-to-br from-[#bf9a62] to-[#8c6a3c]",
+  SKIP: "bg-gradient-to-br from-[#a35c49] to-[#6e3628]",
+  UNSUPPORTED: "bg-gradient-to-br from-[#6f665d] to-[#433c36]",
+} as const;
 
 type Step = "start" | "detecting" | "select" | "evaluating" | "result";
 
@@ -49,6 +67,28 @@ export default function BuyPage() {
   const [added, setAdded] = useState(false);
   const [adding, setAdding] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [scanOpen, setScanOpen] = useState(false);
+
+  usePlusAction(() => setScanOpen(true));
+
+  /** Quick scan ("+") finished and the user wants the full breakdown: hand its result to this page. */
+  const showFullResult = (d: DetectResponse, itemId: string, r: EvaluateResponse, photo: string) => {
+    const it = d.items.find((x) => x.id === itemId);
+    setPreview(photo);
+    setDet(d);
+    setSelected(itemId);
+    setDraft({ ...(it?.attributes ?? {}) });
+    setPrice("");
+    setError(null);
+    setAdded(false);
+    setEditing(false);
+    setResult(r);
+    setStep("result");
+    setScanOpen(false);
+    window.scrollTo({ top: 0 });
+  };
+
+  const scanSheet = <QuickScanSheet open={scanOpen} onClose={() => setScanOpen(false)} onFull={showFullResult} />;
 
   useEffect(() => {
     if (step !== "detecting" && step !== "evaluating") return;
@@ -157,6 +197,8 @@ export default function BuyPage() {
 
   if (step === "result" && result) {
     return (
+      <div className="mx-auto max-w-2xl">
+      {scanSheet}
       <ResultView
         r={result}
         fallbackImage={selItem?.image_url || selItem?.cutout_url}
@@ -167,40 +209,40 @@ export default function BuyPage() {
         onBack={() => setStep("select")}
         onRecheck={recheck}
       />
+      </div>
     );
   }
 
   return (
     <div>
-      <PageTitle title="Should I buy it?" subtitle="Snap the item in the store — on a hanger, a rack, or on you." />
+      {scanSheet}
+      <div className="pt-2 sm:pt-6">
+        <h1 className="font-display text-[44px] sm:text-[64px] leading-[0.95]">Should I buy it?</h1>
+        <p className="text-sm text-black/50 mt-2">Snap the item in the store — on a hanger, a rack, or on you.</p>
+      </div>
 
       {error && (
-        <div className="mb-4">
+        <div className="mt-4 mx-auto max-w-2xl">
           <ErrorBanner message={error} />
         </div>
       )}
 
       {step === "start" && (
-        <>
-          <Card className="p-5 mb-4 relative overflow-hidden">
-            <div className="absolute -right-12 -bottom-12 size-44 rounded-full bg-accent-soft" />
-            <div className="relative">
-              <div className="grid place-items-center size-12 rounded-2xl bg-ink text-white mb-3">
-                <ShoppingBag className="size-6" />
-              </div>
-              <h2 className="text-xl font-bold tracking-tight">Know before you buy</h2>
-              <p className="text-sm text-black/60 mt-1 max-w-sm">
-                We&apos;ll count how many <b>new outfits</b> it unlocks with your closet, check if you already own
-                something like it, and work out the cost per wear.
-              </p>
-            </div>
-          </Card>
-          <FilePicker onFiles={onFiles} multiple={false} cameraLabel="Snap the item" libraryLabel="Upload photo" />
-        </>
+        <div className="mt-8 sm:mt-12 grid grid-cols-2 lg:grid-cols-[1fr_1.35fr_1fr] items-center gap-x-4 gap-y-6 lg:gap-10">
+          <SpinningGarment kind="tee" label="Black tee" videoSrc={SPIN_VIDEOS.tee} className="order-1 max-w-[170px] lg:max-w-[260px] w-full justify-self-center" />
+          <div className="order-3 col-span-2 lg:order-2 lg:col-span-1">
+            <CaptureCards onFiles={onFiles} />
+            <p className="text-center text-[13px] text-black/45 mt-4 max-w-sm mx-auto">
+              We count the new outfits it unlocks with your closet, check for look-alikes you already own, and work out
+              the cost per wear.
+            </p>
+          </div>
+          <SpinningGarment kind="jeans" label="Denim" videoSrc={SPIN_VIDEOS.jeans} className="order-2 lg:order-3 max-w-[170px] lg:max-w-[260px] w-full justify-self-center" />
+        </div>
       )}
 
       {(step === "detecting" || step === "select" || step === "evaluating") && preview && (
-        <div className="space-y-4">
+        <div className="space-y-4 mt-6 mx-auto max-w-2xl">
           <PhotoWithBoxes
             src={det?.image_url || preview}
             boxes={(det?.items ?? []).map((i) => ({ id: i.id, bbox: i.bbox, label: i.label }))}
@@ -460,12 +502,12 @@ function ResultView({
         className={cn(
           "pop rounded-[28px] p-5 text-white relative overflow-hidden",
           unsupported
-            ? "bg-gradient-to-br from-zinc-600 to-zinc-800"
+            ? DECISION_TONE.UNSUPPORTED
             : buy
-              ? "bg-gradient-to-br from-emerald-500 to-teal-600"
+              ? DECISION_TONE.BUY
               : consider
-                ? "bg-gradient-to-br from-amber-400 to-amber-600"
-                : "bg-gradient-to-br from-rose-500 to-red-600",
+                ? DECISION_TONE.CONSIDER
+                : DECISION_TONE.SKIP,
         )}
         data-testid="verdict-card"
         data-decision={decision}
@@ -487,7 +529,7 @@ function ResultView({
             </div>
             <div
               className={cn(
-                "font-black tracking-tight mt-2 leading-none",
+                "font-display font-semibold mt-2 leading-none",
                 unsupported ? "text-3xl" : consider ? "text-4xl sm:text-6xl" : "text-6xl",
               )}
             >
@@ -612,7 +654,7 @@ function ResultView({
       <OutfitModal outfits={flat} index={zoom} candidateId={item?.id} onIndex={setZoom} onClose={closeZoom} />
 
       {/* Actions */}
-      <div className="sticky bottom-20 z-10 pt-2">
+      <div className="sticky bottom-28 z-10 pt-2">
         <div className="rounded-3xl bg-white/95 backdrop-blur border border-black/5 shadow-xl p-2.5 flex gap-2">
           <Button variant="secondary" onClick={onAgain} className="shrink-0 w-11 !px-0 sm:w-auto sm:!px-5" aria-label="Try another" title="Try another">
             <RotateCcw className="size-4" /> <span className="hidden sm:inline">Try another</span>
@@ -907,3 +949,250 @@ function OutfitGroup({
   );
 }
 
+
+/* --------------------------- Start: capture cards --------------------------- */
+
+function CaptureCards({ onFiles }: { onFiles: (files: File[]) => void }) {
+  const cam = useRef<HTMLInputElement>(null);
+  const lib = useRef<HTMLInputElement>(null);
+  const handle = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith("image/") || f.type === "");
+    if (files.length) onFiles(files);
+    e.target.value = "";
+  };
+  const card =
+    "group relative flex flex-col justify-between text-left rounded-[24px] p-5 h-52 sm:h-64 overflow-hidden transition duration-300 hover:-translate-y-1 active:scale-[0.99]";
+  return (
+    <div className="grid grid-cols-2 gap-3 sm:gap-4">
+      <input ref={lib} type="file" accept="image/*" className="hidden" onChange={handle} />
+      <input ref={cam} type="file" accept="image/*" capture="environment" className="hidden" onChange={handle} />
+      <button type="button" onClick={() => lib.current?.click()} className={cn(card, "bg-oat hover:bg-stone")}>
+        <span className="grid place-items-center size-12 rounded-2xl bg-white/80">
+          <Upload className="size-5" />
+        </span>
+        <span>
+          <span className="block font-display text-2xl sm:text-3xl leading-none">Upload</span>
+          <span className="block text-[13px] text-black/50 mt-1.5">A photo from your camera roll</span>
+        </span>
+      </button>
+      <button type="button" onClick={() => cam.current?.click()} className={cn(card, "bg-ink text-[#f1ebe0]")}>
+        <span className="grid place-items-center size-12 rounded-2xl bg-white/10">
+          <Camera className="size-5" />
+        </span>
+        <span>
+          <span className="block font-display text-2xl sm:text-3xl leading-none">Take photo</span>
+          <span className="block text-[13px] text-white/50 mt-1.5">Snap it right in the store</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
+/* ------------------------- "+" : quick scan & score ------------------------- */
+
+const RING_COLOR: Record<string, string> = {
+  BUY: "#5a6e50",
+  CONSIDER: "#a8834d",
+  SKIP: "#8f4a3a",
+  UNSUPPORTED: "#6f665d",
+};
+
+function ScoreRing({ score, decision }: { score: number | null; decision: string }) {
+  const r = 52;
+  const c = 2 * Math.PI * r;
+  const v = Math.max(0, Math.min(100, score ?? 0));
+  const color = RING_COLOR[decision] ?? RING_COLOR.UNSUPPORTED;
+  return (
+    <div className="relative size-36 shrink-0" aria-label={score != null ? `Score ${score} out of 100` : undefined}>
+      <svg viewBox="0 0 120 120" className="size-full -rotate-90">
+        <circle cx="60" cy="60" r={r} fill="none" stroke="#e3e0da" strokeWidth="9" />
+        <circle
+          cx="60"
+          cy="60"
+          r={r}
+          fill="none"
+          stroke={color}
+          strokeWidth="9"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - v / 100)}
+          style={{ transition: "stroke-dashoffset 1s cubic-bezier(0.2,0.8,0.2,1)" }}
+        />
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">
+        <div>
+          <div className="font-display text-4xl leading-none tabular-nums">{score ?? "–"}</div>
+          <div className="text-[11px] text-black/45 mt-1">out of 100</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type ScanPhase = "pick" | "scanning" | "scoring" | "done";
+
+function QuickScanSheet({
+  open,
+  onClose,
+  onFull,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onFull: (det: DetectResponse, itemId: string, r: EvaluateResponse, photo: string) => void;
+}) {
+  const [phase, setPhase] = useState<ScanPhase>("pick");
+  const [photo, setPhoto] = useState<string | null>(null);
+  const [det, setDet] = useState<DetectResponse | null>(null);
+  const [itemId, setItemId] = useState<string | null>(null);
+  const [res, setRes] = useState<EvaluateResponse | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const run = useRef(0);
+
+  const reset = () => {
+    run.current++;
+    setPhase("pick");
+    setPhoto(null);
+    setDet(null);
+    setItemId(null);
+    setRes(null);
+    setErr(null);
+  };
+
+  const close = () => {
+    reset();
+    onClose();
+  };
+
+  const scan = async (files: File[]) => {
+    const f = files[0];
+    if (!f) return;
+    const id = ++run.current;
+    setErr(null);
+    setPhoto(URL.createObjectURL(f));
+    setPhase("scanning");
+    try {
+      const { blob, name } = await prepareImage(f);
+      const d = await api.detect(blob, "candidate", name);
+      if (id !== run.current) return;
+      if (!d.items.length) throw new Error("We couldn't find a clothing item. Try again with it filling more of the frame.");
+      // score the biggest thing in frame
+      const area = (b: number[]) => (b[2] - b[0]) * (b[3] - b[1]);
+      const main = d.items.reduce((a, b) => (area(b.bbox) > area(a.bbox) ? b : a));
+      setDet(d);
+      setItemId(main.id);
+      setPhase("scoring");
+      const r = await api.evaluate(main.id, main.attributes.price ?? null);
+      if (id !== run.current) return;
+      setRes(r);
+      setPhase("done");
+    } catch (e) {
+      if (id !== run.current) return;
+      setErr((e as Error).message);
+      setPhase("pick");
+    }
+  };
+
+  const decision = String(res?.verdict?.decision ?? "").toUpperCase();
+  const unsupported = decision === "UNSUPPORTED" || res?.supported === false;
+  const score = res?.verdict?.score ?? res?.value?.value_score ?? null;
+  const a = res?.item?.attributes ?? {};
+  const cpw = res?.value?.cost_per_wear ?? null;
+
+  return (
+    <Sheet open={open} onClose={close} title={phase === "done" ? "Your score" : "Scan an item"}>
+      {phase === "pick" && (
+        <div>
+          <p className="text-sm text-black/55 mb-4">Point at the piece you&apos;re eyeing. We&apos;ll scan it and score it against your closet.</p>
+          {err && (
+            <div className="mb-4">
+              <ErrorBanner message={err} />
+            </div>
+          )}
+          <FilePicker onFiles={scan} multiple={false} cameraLabel="Take photo" libraryLabel="Upload photo" />
+        </div>
+      )}
+
+      {(phase === "scanning" || phase === "scoring") && photo && (
+        <div>
+          <div className="relative aspect-[4/3] rounded-3xl overflow-hidden bg-oat">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={photo} alt="" className="absolute inset-0 size-full object-cover" />
+            <div className="absolute inset-0 bg-ink/15" />
+            <div className="scanline" />
+          </div>
+          <div className="mt-4 space-y-2 text-sm">
+            <ScanStep done={phase === "scoring"} active={phase === "scanning"} label="Scanning the item" />
+            <ScanStep done={false} active={phase === "scoring"} label="Scoring it against your closet" />
+          </div>
+        </div>
+      )}
+
+      {phase === "done" && res && det && itemId && photo && (
+        <div className="pop">
+          <div className="flex items-center gap-5">
+            <ScoreRing score={unsupported ? null : score} decision={unsupported ? "UNSUPPORTED" : decision} />
+            <div className="min-w-0">
+              <span
+                className={cn(
+                  "inline-block rounded-full px-3 py-1 text-xs font-bold tracking-wide text-white",
+                  DECISION_TONE[(unsupported ? "UNSUPPORTED" : decision) as keyof typeof DECISION_TONE] ?? DECISION_TONE.UNSUPPORTED,
+                )}
+              >
+                {unsupported ? "CAN'T SCORE" : decision}
+              </span>
+              <div className="font-display text-2xl leading-tight mt-2 truncate">
+                {titleCase([a.primary_color, a.subcategory || a.category].filter(Boolean).join(" ")) || "This item"}
+              </div>
+              <div className="text-[13px] text-black/50 mt-1">
+                {res.total_new_outfits ?? 0} new outfit{res.total_new_outfits === 1 ? "" : "s"}
+                {cpw != null ? ` · ${money(cpw, res.value?.currency || "USD")}/wear` : ""}
+              </div>
+            </div>
+          </div>
+          {(res.verdict?.reasons?.length ?? 0) > 0 && (
+            <ul className="mt-5 space-y-2">
+              {res.verdict.reasons.slice(0, 2).map((x, i) => (
+                <li key={i} className="flex gap-2.5 text-sm text-black/70 leading-snug">
+                  <span className="size-1.5 rounded-full bg-walnut mt-[7px] shrink-0" />
+                  {x}
+                </li>
+              ))}
+            </ul>
+          )}
+          {unsupported && res.message && <p className="mt-4 text-sm text-black/60">{res.message}</p>}
+          <div className="mt-6 grid grid-cols-2 gap-2">
+            <Button variant="secondary" onClick={reset}>
+              <RotateCcw className="size-4" /> Scan another
+            </Button>
+            <Button
+              onClick={() => {
+                onFull(det, itemId, res, photo);
+                run.current++;
+                setPhase("pick");
+              }}
+            >
+              Full breakdown
+            </Button>
+          </div>
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function ScanStep({ done, active, label }: { done: boolean; active: boolean; label: string }) {
+  return (
+    <div className={cn("flex items-center gap-2.5", !done && !active && "text-black/35")}>
+      <span
+        className={cn(
+          "grid place-items-center size-5 rounded-full",
+          done ? "bg-walnut text-white" : active ? "border-2 border-walnut border-t-transparent animate-spin" : "border border-black/15",
+        )}
+      >
+        {done && <Check className="size-3" />}
+      </span>
+      {label}
+      {active && "…"}
+    </div>
+  );
+}

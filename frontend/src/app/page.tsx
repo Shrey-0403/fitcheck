@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import { EnterCloset } from "@/components/EnterCloset";
 
 export default function Home() {
-  redirect("/closet");
+  return <EnterCloset />;
 }

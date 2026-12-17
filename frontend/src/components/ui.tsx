@@ -23,7 +23,7 @@ export function Button({ variant = "primary", size = "md", loading, className, c
         size === "md" && "h-11 px-5 text-[15px]",
         size === "lg" && "h-14 px-6 text-base w-full",
         variant === "primary" && "bg-ink text-white hover:bg-black",
-        variant === "accent" && "bg-accent text-white hover:bg-indigo-700",
+        variant === "accent" && "bg-accent text-white hover:bg-walnut-dark",
         variant === "secondary" && "bg-white text-ink border border-black/10 hover:bg-black/[0.03]",
         variant === "ghost" && "text-ink hover:bg-black/5",
         variant === "danger" && "bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100",
